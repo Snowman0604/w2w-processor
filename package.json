@@ -6,7 +6,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test src/policy.test.js"
+    "test": "node --test src/policy.test.js server/w2w.test.js src/live/adapters.test.js"
   },
   "dependencies": {
     "react": "^18.2.0",
