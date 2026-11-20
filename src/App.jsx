@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useMemo } from 'react';
-import { Calendar, User, FileText, Copy, Download, Upload, RefreshCw, Info, Settings, Mail, Link2, ClipboardList, Thermometer, AlertTriangle } from 'lucide-react';
+import { Calendar, Copy, Mail, Thermometer, AlertTriangle, CheckCircle2, Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { AttendancePolicyEngine, WOPolicy, parseDate, scoreInfractions, shouldShowMorrisonToggle } from './policy.js';
 import { W2WParser } from './w2wParser.js';
 import { buildWoExpirationEntries, buildGoogleSheetsScript } from './sheetsScript.js';
@@ -188,12 +188,100 @@ function analyzeSickLeave(nscLog, sickTypes) {
   return results;
 }
 
+const TABS = [
+  { id: 'daily', label: 'Daily: Call-offs & Pickups', Icon: Calendar },
+  { id: 'emails', label: 'Weekly: Point Emails', Icon: Mail },
+  { id: 'sick', label: 'Sick Leave', Icon: Thermometer }
+];
+
+const INFRACTION_ORDER = ['NS/C', 'NS/LC', 'NS/NC', 'NS/S', 'NS/LS', 'Prelim', 'WO', 'WO Host'];
+
+// Rows in a pasted sheet, not counting the header
+const rowCount = (text) => Math.max(0, text.trim().split('\n').length - 1);
+
+function Step({ number, title, hint, aside, children }) {
+  return (
+    <section className="bg-white rounded-xl shadow-lg p-6">
+      <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
+        <div className="flex items-start gap-3">
+          <span className="shrink-0 w-7 h-7 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center">{number}</span>
+          <div>
+            <h2 className="font-semibold text-slate-800">{title}</h2>
+            {hint && <p className="text-sm text-slate-500">{hint}</p>}
+          </div>
+        </div>
+        {aside}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function PasteBox({ label, value, onChange, placeholder, status, height = 'h-40' }) {
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-2 mb-1 text-sm">
+        <span className="font-medium text-slate-700">{label}</span>
+        <span className="flex items-center gap-3">
+          {value.trim() && status}
+          {value && <button onClick={() => onChange('')} className="text-xs text-slate-400 hover:text-slate-700 underline">Clear</button>}
+        </span>
+      </div>
+      <textarea value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} aria-label={label}
+        className={`w-full ${height} p-3 border rounded-lg font-mono text-xs`}/>
+    </div>
+  );
+}
+
+function Found({ count, noun }) {
+  return count > 0
+    ? <span className="text-xs text-green-700 flex items-center gap-1"><CheckCircle2 size={14}/> {count} {noun}{count !== 1 ? 's' : ''}</span>
+    : <span className="text-xs text-amber-700 flex items-center gap-1"><AlertTriangle size={14}/> nothing recognized</span>;
+}
+
+// Name list on the left, email preview on the right; copied names get a tick
+function EmailPicker({ items, selected, onSelect, badge, done, emailText, onCopy, copySuccess }) {
+  return (
+    <div className="border rounded-lg overflow-hidden flex flex-col md:flex-row md:h-96">
+      <div className="md:w-1/3 border-b md:border-b-0 md:border-r overflow-y-auto max-h-60 md:max-h-none min-w-0">
+        {items.map(item => (
+          <button key={item.name} onClick={() => onSelect(item.name)}
+            className={`w-full text-left px-4 py-3 border-b flex justify-between items-center gap-2 hover:bg-slate-50 ${selected?.name === item.name ? 'bg-blue-50 border-l-4 border-l-blue-600' : ''}`}>
+            <span className="font-medium truncate flex items-center gap-1">
+              {done.has(item.name) && <Check size={14} className="text-green-600 shrink-0" aria-label="copied"/>}
+              {item.name}
+            </span>
+            {badge(item)}
+          </button>
+        ))}
+      </div>
+      <div className="md:w-2/3 flex flex-col min-w-0">
+        <div className="bg-slate-100 px-4 py-2 text-sm border-b flex justify-between items-center gap-2 shrink-0">
+          <span className="font-semibold">Email preview</span>
+          {selected && (
+            <div className="flex gap-2">
+              <button onClick={() => onCopy(false)} className="flex items-center gap-1 px-3 py-1 bg-white border hover:bg-slate-50 text-xs rounded">
+                <Copy size={12}/> {copySuccess === 'copy' ? 'Copied!' : 'Copy'}
+              </button>
+              <button onClick={() => onCopy(true)} className="flex items-center gap-1 px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white text-xs rounded">
+                <Copy size={12}/> {copySuccess === 'copy-next' ? 'Copied!' : 'Copy & next'}
+              </button>
+            </div>
+          )}
+        </div>
+        <div className="flex-1 overflow-y-auto p-4">
+          {selected ? <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed">{emailText}</pre> : <p className="text-slate-400 text-center py-8">Select an employee</p>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function W2WAttendanceProcessor() {
   const [pickupText, setPickupText] = useState('');
   const [calloffText, setCalloffText] = useState('');
-  const [processedEntries, setProcessedEntries] = useState([]);
-  const [activeTab, setActiveTab] = useState('input');
-  const [showInstructions, setShowInstructions] = useState(false);
+  const [activeTab, setActiveTab] = useState('daily');
+  const [showScript, setShowScript] = useState(false);
   const [copySuccess, setCopySuccess] = useState('');
   const [managerName, setManagerName] = useState('MANAGER');
   const [nsCWindow, setNsCWindow] = useState(48);
@@ -224,23 +312,27 @@ export default function W2WAttendanceProcessor() {
   const flaggedSickEmployees = sickLeaveData.filter(e => e.flagged);
   const selectedSickData = flaggedSickEmployees.find(e => e.name === selectedSickEmployee) || flaggedSickEmployees[0];
 
-  const processData = useCallback(() => {
+  // Results update as soon as anything is pasted or a rule changes
+  const processedEntries = useMemo(() => {
     const allEntries = [];
     if (pickupText.trim()) allEntries.push(...W2WParser.parsePickupPage(pickupText));
     if (calloffText.trim()) allEntries.push(...W2WParser.parseCalloffPage(calloffText));
-    
+
     const processed = allEntries.map((entry, idx) => {
       const infraction = AttendancePolicyEngine.determineInfractionType(entry, { nsCWindow, allowAnyDay2Days, morrisonMode });
-      return { ...entry, id: idx, infraction: infraction.type, reason: infraction.reason, 
+      return { ...entry, id: idx, infraction: infraction.type, reason: infraction.reason,
                points: infraction.points, isCancelled: false };
     });
-    
+
     processed.sort((a, b) => a.shiftDate - b.shiftDate);
-    
-    setProcessedEntries(processed);
-    setActiveTab('results');
+    return processed;
   }, [pickupText, calloffText, nsCWindow, allowAnyDay2Days, morrisonMode]);
 
+  const pickupCount = processedEntries.filter(e => e.isPickup).length;
+  const calloffCount = processedEntries.length - pickupCount;
+  const typeCounts = INFRACTION_ORDER
+    .map(type => ({ type, count: processedEntries.filter(e => e.infraction === type).length }))
+    .filter(t => t.count > 0);
   const processEmailSheets = useCallback(() => {
     const nscLog = SheetParser.parseNSCLog(nscLogText);
     const infractionList = SheetParser.parseInfractionList(infractionListText);
@@ -410,8 +502,26 @@ export default function W2WAttendanceProcessor() {
   const generateGoogleSheetsScript = () => buildGoogleSheetsScript(processedEntries, woExpirationEntries);
 
   const copyToClipboard = async (text, label) => {
-    try { await navigator.clipboard.writeText(text); setCopySuccess(label); setTimeout(() => setCopySuccess(''), 2000); } 
-    catch (e) { console.error(e); }
+    try { await navigator.clipboard.writeText(text); setCopySuccess(label); setTimeout(() => setCopySuccess(''), 2000); return true; }
+    catch (e) { console.error(e); return false; }
+  };
+
+  const [copiedEmails, setCopiedEmails] = useState(() => new Set());
+  const [copiedSickEmails, setCopiedSickEmails] = useState(() => new Set());
+  const [emailsGenerated, setEmailsGenerated] = useState(false);
+
+  const generateEmails = () => {
+    processEmailSheets();
+    setCopiedEmails(new Set());
+    setEmailsGenerated(true);
+  };
+
+  // Copies one person's email, ticks them off, and with advance moves on to the next name
+  const copyEmailFor = async ({ list, person, text, advance, markDone, select }) => {
+    if (!person || !(await copyToClipboard(text, advance ? 'copy-next' : 'copy'))) return;
+    markDone(prev => new Set(prev).add(person.name));
+    const next = list[list.findIndex(p => p.name === person.name) + 1];
+    if (advance && next) select(next.name);
   };
 
   const getInfractionColor = (type) => {
@@ -423,194 +533,162 @@ export default function W2WAttendanceProcessor() {
   };
 
   const selectedEmployeeData = emailData.find(e => e.name === selectedEmployee);
+  const netPoints = processedEntries.reduce((s, e) => s + e.points, 0);
+
+  const managerField = (
+    <label className="flex items-center gap-2 text-sm">
+      Sign emails as: <input type="text" value={managerName} onChange={e => setManagerName(e.target.value)} className="px-2 py-1 border rounded w-40" />
+    </label>
+  );
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-slate-50 to-slate-100 p-4">
       <div className="max-w-6xl mx-auto">
-        <div className="bg-white rounded-xl shadow-lg p-6 mb-6">
-          <div className="flex items-center justify-between flex-wrap gap-4">
-            <div>
-              <h1 className="text-2xl font-bold text-slate-800">W2W Attendance Helper</h1>
-              <p className="text-slate-500 mt-1">Process requests & generate weekly emails</p>
-            </div>
-            <button onClick={() => setShowInstructions(!showInstructions)}
-              className="flex items-center gap-2 px-4 py-2 bg-slate-100 hover:bg-slate-200 rounded-lg">
-              <Info size={18} /> {showInstructions ? 'Hide' : 'Help'}
-            </button>
-          </div>
-          
-          {showInstructions && (
-            <div className="mt-4 p-4 bg-blue-50 rounded-lg border border-blue-200 text-sm grid md:grid-cols-2 gap-4">
-              <div>
-                <p className="font-semibold text-blue-800 mb-1">Daily: Process W2W</p>
-                <p className="text-blue-700">Paste pickups + calloffs → Process → Export script</p>
-              </div>
-              <div>
-                <p className="font-semibold text-blue-800 mb-1">Weekly: Send Emails</p>
-                <p className="text-blue-700">Paste 3 sheets → Generate → Click name → Copy email</p>
-              </div>
-            </div>
-          )}
-        </div>
+        <header className="bg-white rounded-xl shadow-lg p-6 mb-4">
+          <h1 className="text-2xl font-bold text-slate-800">W2W Attendance Helper</h1>
+          <p className="text-slate-500 mt-1">Daily: turn W2W call-offs and pickups into a Google Sheets update. Weekly: write point and sick-leave emails.</p>
+        </header>
 
-        <div className="bg-white rounded-xl shadow-lg p-4 mb-6 flex flex-wrap gap-4 items-center">
-          <label className="flex items-center gap-2 text-sm">
-            NS-C: <input type="range" min={12} max={72} value={nsCWindow} onChange={e => setNsCWindow(+e.target.value)} className="w-20" />
-            <span className="text-blue-600 font-semibold w-8">{nsCWindow}h</span>
-          </label>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={allowAnyDay2Days} onChange={e => setAllowAnyDay2Days(e.target.checked)} />
-            Allow all call-offs to be made up within 2 days
-          </label>
-          {showMorrisonToggle && (
-            <label className="flex items-center gap-2 text-sm" title="Turns off prelim excusals for shifts before 11/30/2026 - prelim/exam call-offs are recorded as NS/C. Prelims on later shifts always count.">
-              <input type="checkbox" checked={morrisonMode} onChange={e => setMorrisonMode(e.target.checked)} />
-              Morrison Toggle (prelims count as NS/C)
-            </label>
-          )}
-          <label className="flex items-center gap-2 text-sm">
-            Manager: <input type="text" value={managerName} onChange={e => setManagerName(e.target.value)} className="px-2 py-1 border rounded w-24" />
-          </label>
-        </div>
-
-        <div className="flex gap-2 mb-4 flex-wrap">
-          {['input', 'results', 'export', 'emails', 'sick'].map(tab => (
-            <button key={tab} onClick={() => setActiveTab(tab)}
-              className={`px-4 py-2 rounded-lg font-medium flex items-center gap-2 ${activeTab === tab ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>
-              {tab === 'emails' ? <Mail size={16}/> : tab === 'sick' ? <Thermometer size={16}/> : tab === 'input' ? <Upload size={16}/> : tab === 'results' ? <FileText size={16}/> : <Settings size={16}/>}
-              {tab === 'sick' ? 'Sick Leave Analyzer' : tab.charAt(0).toUpperCase() + tab.slice(1)}
+        <nav className="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-4">
+          {TABS.map(({ id, label, Icon }) => (
+            <button key={id} onClick={() => setActiveTab(id)}
+              className={`px-4 py-3 rounded-lg font-medium flex items-center justify-center gap-2 ${activeTab === id ? 'bg-blue-600 text-white shadow' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>
+              <Icon size={16}/> {label}
             </button>
           ))}
-        </div>
+        </nav>
 
-        {activeTab === 'input' && (
+        {activeTab === 'daily' && (
           <div className="space-y-4">
-            <div className="grid md:grid-cols-2 gap-4">
-              <div className="bg-white rounded-xl shadow-lg p-6">
-                <h2 className="font-semibold text-slate-800 mb-3 flex items-center gap-2"><Upload size={18} className="text-blue-600"/> Pickups</h2>
-                <textarea value={pickupText} onChange={e => setPickupText(e.target.value)} placeholder="Paste Trades Awaiting Approval..." className="w-full h-56 p-3 border rounded-lg font-mono text-sm"/>
+            <Step number={1} title="Paste from W2W" hint="On each W2W page press Ctrl+A, Ctrl+C, then paste below. Results update automatically.">
+              <div className="grid md:grid-cols-2 gap-4">
+                <PasteBox label="Pickups (Trades Awaiting Approval)" value={pickupText} onChange={setPickupText}
+                  placeholder="Paste Trades Awaiting Approval..." status={<Found count={pickupCount} noun="pickup"/>}/>
+                <PasteBox label="Call-offs (Pending Time Off)" value={calloffText} onChange={setCalloffText}
+                  placeholder="Paste Pending Time Off..." status={<Found count={calloffCount} noun="call-off"/>}/>
               </div>
-              <div className="bg-white rounded-xl shadow-lg p-6">
-                <h2 className="font-semibold text-slate-800 mb-3 flex items-center gap-2"><Calendar size={18} className="text-orange-600"/> Calloffs</h2>
-                <textarea value={calloffText} onChange={e => setCalloffText(e.target.value)} placeholder="Paste Pending Time Off..." className="w-full h-56 p-3 border rounded-lg font-mono text-sm"/>
+              <div className="mt-4 pt-4 border-t flex flex-wrap gap-x-6 gap-y-2 items-center text-sm text-slate-600">
+                <span className="font-medium text-slate-700">Rules:</span>
+                <label className="flex items-center gap-2" title="Call-offs with at least this much notice are NS/C; less is NS/LC">
+                  NS-C notice: <input type="range" min={12} max={72} value={nsCWindow} onChange={e => setNsCWindow(+e.target.value)} className="w-20" />
+                  <span className="text-blue-600 font-semibold w-8">{nsCWindow}h</span>
+                </label>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={allowAnyDay2Days} onChange={e => setAllowAnyDay2Days(e.target.checked)} />
+                  Allow all call-offs to be made up within 2 days
+                </label>
+                {showMorrisonToggle && (
+                  <label className="flex items-center gap-2" title="Turns off prelim excusals for shifts before 11/30/2026 - prelim/exam call-offs are recorded as NS/C. Prelims on later shifts always count.">
+                    <input type="checkbox" checked={morrisonMode} onChange={e => setMorrisonMode(e.target.checked)} />
+                    Morrison Toggle (prelims count as NS/C)
+                  </label>
+                )}
               </div>
-            </div>
-            <div className="flex justify-center">
-              <button onClick={processData} disabled={!pickupText.trim() && !calloffText.trim()} className="flex items-center gap-2 px-8 py-3 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-semibold rounded-xl shadow-lg">
-                <RefreshCw size={20}/> Let's Go
-              </button>
-            </div>
-          </div>
-        )}
+            </Step>
 
-        {activeTab === 'results' && (
-          <div className="bg-white rounded-xl shadow-lg p-6">
-            <div className="flex justify-between items-center mb-4">
-              <h2 className="font-semibold">Results ({processedEntries.length})</h2>
-              <div className="flex gap-3 text-sm">
-                <span>Net: {processedEntries.reduce((s,e) => s + e.points, 0)} pts</span>
-              </div>
-            </div>
-            {processedEntries.length === 0 ? <p className="text-slate-400 text-center py-12">Process data first</p> : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead><tr className="border-b"><th className="text-left py-2 px-3">Employee</th><th className="text-left py-2 px-3">Date</th><th className="text-left py-2 px-3">Type</th><th className="text-left py-2 px-3">Pts</th></tr></thead>
-                  <tbody>
-                    {processedEntries.map((e,i) => (
-                      <tr key={i} className={`border-b hover:bg-slate-50`}>
-                        <td className="py-2 px-3 font-medium">{e.name}</td>
-                        <td className="py-2 px-3">{e.shiftDate.toLocaleDateString('en-US',{month:'short',day:'numeric'})}</td>
-                        <td className="py-2 px-3"><span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${getInfractionColor(e.infraction)}`}>{e.infraction}</span></td>
-                        <td className="py-2 px-3"><span className={e.points > 0 ? 'text-red-600' : e.points < 0 ? 'text-green-600' : ''}>{e.points > 0 ? '+' : ''}{e.points}</span></td>
-                      </tr>
+            <Step number={2} title="Check the results" hint="Fix anything odd, then copy again."
+              aside={processedEntries.length > 0 && <span className="text-sm text-slate-600">Net: <strong>{netPoints}</strong> pts</span>}>
+              {processedEntries.length === 0 ? <p className="text-slate-400 text-center py-8">Paste a W2W page above to see results here</p> : (
+                <>
+                  <div className="flex flex-wrap gap-2 mb-4">
+                    {typeCounts.map(({ type, count }) => (
+                      <span key={type} title={getInfractionDisplayName(type)} className={`px-2 py-0.5 rounded-full text-xs font-semibold ${getInfractionColor(type)}`}>{type} × {count}</span>
                     ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead><tr className="border-b text-slate-500"><th className="text-left py-2 px-3">Employee</th><th className="text-left py-2 px-3">Shift</th><th className="text-left py-2 px-3">Type</th><th className="text-left py-2 px-3">Pts</th><th className="text-left py-2 px-3">Why</th></tr></thead>
+                      <tbody>
+                        {processedEntries.map((e,i) => (
+                          <tr key={i} className="border-b align-top hover:bg-slate-50">
+                            <td className="py-2 px-3 font-medium whitespace-nowrap">{e.name}</td>
+                            <td className="py-2 px-3 whitespace-nowrap">{e.shiftDate.toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric'})}<div className="text-xs text-slate-400">{e.shiftTime}</div></td>
+                            <td className="py-2 px-3"><span title={getInfractionDisplayName(e.infraction)} className={`px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap ${getInfractionColor(e.infraction)}`}>{e.infraction}</span></td>
+                            <td className="py-2 px-3"><span className={e.points > 0 ? 'text-red-600' : e.points < 0 ? 'text-green-600' : ''}>{e.points > 0 ? '+' : ''}{e.points}</span></td>
+                            <td className="py-2 px-3 text-xs text-slate-500">{e.reason}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              )}
+            </Step>
 
-        {activeTab === 'export' && (
-          <div className="bg-white rounded-xl shadow-lg p-6">
-            <div className="flex justify-between items-center mb-4">
-              <h2 className="font-semibold">Google Sheets Script</h2>
-              <button onClick={() => copyToClipboard(generateGoogleSheetsScript(), 'script')} disabled={processedEntries.length === 0} className="flex items-center gap-2 px-4 py-2 bg-green-600 hover:bg-green-700 disabled:bg-slate-300 text-white rounded-lg">
-                <Copy size={16}/> {copySuccess === 'script' ? 'Copied!' : 'Copy'}
-              </button>
-            </div>
-            <pre className="bg-slate-900 text-green-400 p-4 rounded-lg text-xs overflow-auto max-h-72 font-mono">{processedEntries.length > 0 ? generateGoogleSheetsScript() : '// Process data first'}</pre>
+            <Step number={3} title="Update the Google Sheet" hint="Copy the script, paste it into the sheet's Apps Script editor, and run addInfractions."
+              aside={
+                <button onClick={() => copyToClipboard(generateGoogleSheetsScript(), 'script')} disabled={processedEntries.length === 0}
+                  className="flex items-center gap-2 px-5 py-2 bg-green-600 hover:bg-green-700 disabled:bg-slate-300 text-white font-semibold rounded-lg">
+                  <Copy size={16}/> {copySuccess === 'script' ? 'Copied!' : 'Copy script'}
+                </button>
+              }>
+              {processedEntries.length > 0 && (
+                <>
+                  <button onClick={() => setShowScript(s => !s)} className="text-sm text-slate-500 hover:text-slate-800 flex items-center gap-1">
+                    {showScript ? <ChevronDown size={16}/> : <ChevronRight size={16}/>} {showScript ? 'Hide' : 'Show'} script
+                  </button>
+                  {showScript && <pre className="mt-2 bg-slate-900 text-green-400 p-4 rounded-lg text-xs overflow-auto max-h-72 font-mono">{generateGoogleSheetsScript()}</pre>}
+                </>
+              )}
+            </Step>
           </div>
         )}
 
         {activeTab === 'emails' && (
           <div className="space-y-4">
-            <div className="bg-white rounded-xl shadow-lg p-6">
-              <h2 className="font-semibold mb-4 flex items-center gap-2"><ClipboardList size={18} className="text-purple-600"/> Paste Sheets (Ctrl+A → Ctrl+C)</h2>
+            <Step number={1} title="Paste the three Google Sheets" hint="In each sheet press Ctrl+A, Ctrl+C, then paste below. The Infraction List is required.">
               <div className="grid md:grid-cols-3 gap-4 mb-4">
-                <div><label className="block text-sm font-medium mb-1">NS-C Log</label><textarea value={nscLogText} onChange={e => setNscLogText(e.target.value)} placeholder="Paste NS-C Log..." className="w-full h-28 p-2 border rounded-lg font-mono text-xs"/></div>
-                <div><label className="block text-sm font-medium mb-1">Infraction List</label><textarea value={infractionListText} onChange={e => setInfractionListText(e.target.value)} placeholder="Paste Infraction List..." className="w-full h-28 p-2 border rounded-lg font-mono text-xs"/></div>
-                <div><label className="block text-sm font-medium mb-1">WO Expiration</label><textarea value={woExpirationText} onChange={e => setWoExpirationText(e.target.value)} placeholder="Paste WO Expiration..." className="w-full h-28 p-2 border rounded-lg font-mono text-xs"/></div>
+                <PasteBox label="NS-C Log" value={nscLogText} onChange={setNscLogText} placeholder="Paste NS-C Log..." height="h-28"
+                  status={<Found count={rowCount(nscLogText)} noun="row"/>}/>
+                <PasteBox label="Infraction List" value={infractionListText} onChange={setInfractionListText} placeholder="Paste Infraction List..." height="h-28"
+                  status={<Found count={rowCount(infractionListText)} noun="row"/>}/>
+                <PasteBox label="WO Expiration" value={woExpirationText} onChange={setWoExpirationText} placeholder="Paste WO Expiration..." height="h-28"
+                  status={<Found count={rowCount(woExpirationText)} noun="row"/>}/>
               </div>
-              <button onClick={processEmailSheets} disabled={!infractionListText.trim()} className="flex items-center gap-2 px-6 py-2 bg-purple-600 hover:bg-purple-700 disabled:bg-slate-300 text-white rounded-lg"><Mail size={18}/> Generate Emails</button>
-            </div>
+              <div className="flex flex-wrap gap-4 items-center">
+                <button onClick={generateEmails} disabled={!infractionListText.trim()} className="flex items-center gap-2 px-6 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-semibold rounded-lg"><Mail size={18}/> {emailsGenerated ? 'Regenerate emails' : 'Generate emails'}</button>
+                {managerField}
+              </div>
+            </Step>
 
-            {rawEmailData.length > 0 && (
-              <div className="bg-white rounded-xl shadow-lg overflow-hidden">
-                <button onClick={() => setShowRawData(s => !s)} className="w-full flex items-center justify-between px-4 py-3 font-semibold text-sm text-slate-700 hover:bg-slate-50">
-                  <span>RAW DATA <span className="font-normal text-slate-400">({rawEmailData.length} employees)</span></span>
-                  <span className="text-slate-400 text-xs">{showRawData ? '▲ hide' : '▼ show'}</span>
-                </button>
-                {showRawData && (
-                  <div className="border-t px-4 py-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-60 overflow-y-auto">
-                    {rawEmailData.map(emp => (
-                      <div key={emp.name} className="flex justify-between items-center text-sm px-2 py-1 rounded bg-slate-50">
-                        <span className="truncate mr-2">{emp.name}</span>
-                        <span className={`shrink-0 font-mono font-semibold ${emp.totalPoints > 0 ? 'text-red-600' : 'text-slate-400'}`}>{emp.totalPoints}</span>
+            {emailsGenerated && (
+              <Step number={2} title="Send the emails" hint="Pick a name, check the email, and copy it into your mail. “Copy & next” moves down the list."
+                aside={emailData.length > 0 && <span className="text-sm text-slate-600">{copiedEmails.size} of {emailData.length} copied</span>}>
+                {emailData.length === 0 ? <p className="text-slate-400 text-center py-8">Nobody has infraction points right now.</p> : (
+                  <EmailPicker items={emailData} selected={selectedEmployeeData} onSelect={setSelectedEmployee} done={copiedEmails}
+                    badge={emp => <span className={`shrink-0 text-xs px-2 py-0.5 rounded-full ${emp.totalPoints >= 4 ? 'bg-red-100 text-red-700' : emp.totalPoints >= 3 ? 'bg-orange-100 text-orange-700' : 'bg-yellow-100 text-yellow-700'}`}>{emp.totalPoints} pts</span>}
+                    emailText={generateEmail(selectedEmployeeData)} copySuccess={copySuccess}
+                    onCopy={advance => copyEmailFor({ list: emailData, person: selectedEmployeeData, text: generateEmail(selectedEmployeeData), advance, markDone: setCopiedEmails, select: setSelectedEmployee })}/>
+                )}
+
+                {rawEmailData.length > 0 && (
+                  <div className="mt-4 border rounded-lg overflow-hidden">
+                    <button onClick={() => setShowRawData(s => !s)} className="w-full flex items-center gap-1 px-4 py-2 text-sm text-slate-600 hover:bg-slate-50">
+                      {showRawData ? <ChevronDown size={16}/> : <ChevronRight size={16}/>} Everyone's points ({rawEmailData.length} employees)
+                    </button>
+                    {showRawData && (
+                      <div className="border-t px-4 py-3 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2 max-h-60 overflow-y-auto">
+                        {rawEmailData.map(emp => (
+                          <div key={emp.name} className="flex justify-between items-center text-sm px-2 py-1 rounded bg-slate-50">
+                            <span className="truncate mr-2">{emp.name}</span>
+                            <span className={`shrink-0 font-mono font-semibold ${emp.totalPoints > 0 ? 'text-red-600' : 'text-slate-400'}`}>{emp.totalPoints}</span>
+                          </div>
+                        ))}
                       </div>
-                    ))}
+                    )}
                   </div>
                 )}
-              </div>
-            )}
-
-            {emailData.length > 0 && (
-              <div className="bg-white rounded-xl shadow-lg overflow-hidden">
-                <div className="flex h-96">
-                  <div className="w-1/3 border-r flex flex-col min-w-0">
-                    <div className="bg-slate-100 px-4 py-2 font-semibold text-sm border-b shrink-0">Employees ({emailData.length})</div>
-                    <div className="overflow-y-auto flex-1">
-                      {emailData.map(emp => (
-                        <button key={emp.name} onClick={() => setSelectedEmployee(emp.name)} className={`w-full text-left px-4 py-3 border-b flex justify-between items-center hover:bg-slate-50 ${selectedEmployee === emp.name ? 'bg-blue-50 border-l-4 border-l-blue-600' : ''}`}>
-                          <span className="font-medium">{emp.name}</span>
-                          <span className={`text-xs px-2 py-0.5 rounded-full ${emp.totalPoints >= 4 ? 'bg-red-100 text-red-700' : emp.totalPoints >= 3 ? 'bg-orange-100 text-orange-700' : 'bg-yellow-100 text-yellow-700'}`}>{emp.totalPoints} pts</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="w-2/3 flex flex-col min-w-0">
-                    <div className="bg-slate-100 px-4 py-2 font-semibold text-sm border-b flex justify-between items-center shrink-0">
-                      <span>Email Preview</span>
-                      {selectedEmployeeData && <button onClick={() => copyToClipboard(generateEmail(selectedEmployeeData), 'email')} className="flex items-center gap-1 px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white text-xs rounded"><Copy size={12}/> {copySuccess === 'email' ? 'Copied!' : 'Copy'}</button>}
-                    </div>
-                    <div className="flex-1 overflow-y-auto p-4">
-                      {selectedEmployeeData ? <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed">{generateEmail(selectedEmployeeData)}</pre> : <p className="text-slate-400 text-center py-8">Select an employee</p>}
-                    </div>
-                  </div>
-                </div>
-              </div>
+              </Step>
             )}
           </div>
         )}
 
         {activeTab === 'sick' && (
           <div className="space-y-4">
-            <div className="bg-white rounded-xl shadow-lg p-6">
-              <h2 className="font-semibold mb-1 flex items-center gap-2"><Thermometer size={18} className="text-rose-600"/> Sick Leave Analyzer</h2>
-              <p className="text-sm text-slate-500 mb-4">Flags anyone with {SICK_CALLOFF_THRESHOLD}+ sick call-offs within any {SICK_WINDOW_DAYS}-day period. Request a doctor's note stating when they can return.</p>
-              <label className="block text-sm font-medium mb-1">NS-C Log <span className="font-normal text-slate-400">(shared with the Emails tab)</span></label>
-              <textarea value={nscLogText} onChange={e => setNscLogText(e.target.value)} placeholder="Paste NS-C Log..." className="w-full h-28 p-2 border rounded-lg font-mono text-xs mb-3"/>
-              <div className="flex flex-wrap gap-4 text-sm">
+            <Step number={1} title="Paste the NS-C Log" hint="The same sheet as on the Emails tab; pasting it in either place fills both.">
+              <PasteBox label="NS-C Log" value={nscLogText} onChange={setNscLogText} placeholder="Paste NS-C Log..." height="h-28"
+                status={<Found count={rowCount(nscLogText)} noun="row"/>}/>
+              <div className="mt-3 flex flex-wrap gap-x-6 gap-y-2 items-center text-sm">
                 <label className="flex items-center gap-2">
                   <input type="checkbox" checked={includeLateSick} onChange={e => setIncludeLateSick(e.target.checked)} />
                   Count late sick calls (NS/LS) too
@@ -619,19 +697,17 @@ export default function W2WAttendanceProcessor() {
                   <input type="checkbox" checked={sickFlaggedOnly} onChange={e => setSickFlaggedOnly(e.target.checked)} />
                   Show flagged only
                 </label>
+                {managerField}
               </div>
-            </div>
+            </Step>
 
             {nscLogText.trim() && (
-              <div className="bg-white rounded-xl shadow-lg p-6">
-                <div className="flex justify-between items-center mb-4 flex-wrap gap-2">
-                  <h2 className="font-semibold">Sick Call-offs ({sickLeaveData.length} employees)</h2>
-                  <span className="text-sm text-rose-700 font-medium">{sickLeaveData.filter(e => e.flagged).length} flagged</span>
-                </div>
-                {sickLeaveData.length === 0 ? <p className="text-slate-400 text-center py-12">No sick call-offs found in the NS-C Log</p> : (
+              <Step number={2} title="Review sick call-offs" hint={`Flags anyone with ${SICK_CALLOFF_THRESHOLD}+ sick call-offs within any ${SICK_WINDOW_DAYS}-day period. Ask them for a doctor's note stating when they can return.`}
+                aside={<span className="text-sm text-rose-700 font-medium">{flaggedSickEmployees.length} flagged of {sickLeaveData.length}</span>}>
+                {sickLeaveData.length === 0 ? <p className="text-slate-400 text-center py-8">No sick call-offs found in the NS-C Log</p> : (
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
-                      <thead><tr className="border-b"><th className="text-left py-2 px-3">Employee</th><th className="text-left py-2 px-3">Count</th><th className="text-left py-2 px-3">Sick Call-off Dates</th><th className="text-left py-2 px-3">Status</th></tr></thead>
+                      <thead><tr className="border-b text-slate-500"><th className="text-left py-2 px-3">Employee</th><th className="text-left py-2 px-3">Count</th><th className="text-left py-2 px-3">Sick Call-off Dates</th><th className="text-left py-2 px-3">Status</th></tr></thead>
                       <tbody>
                         {sickLeaveData.filter(e => !sickFlaggedOnly || e.flagged).map(emp => (
                           <tr key={emp.name} className={`border-b align-top ${emp.flagged ? 'bg-rose-50' : 'hover:bg-slate-50'}`}>
@@ -662,39 +738,22 @@ export default function W2WAttendanceProcessor() {
                     </table>
                   </div>
                 )}
-              </div>
+              </Step>
             )}
 
             {flaggedSickEmployees.length > 0 && (
-              <div className="bg-white rounded-xl shadow-lg overflow-hidden">
-                <div className="flex h-96">
-                  <div className="w-1/3 border-r flex flex-col min-w-0">
-                    <div className="bg-slate-100 px-4 py-2 font-semibold text-sm border-b shrink-0">Flagged ({flaggedSickEmployees.length})</div>
-                    <div className="overflow-y-auto flex-1">
-                      {flaggedSickEmployees.map(emp => (
-                        <button key={emp.name} onClick={() => setSelectedSickEmployee(emp.name)} className={`w-full text-left px-4 py-3 border-b flex justify-between items-center hover:bg-slate-50 ${selectedSickData?.name === emp.name ? 'bg-rose-50 border-l-4 border-l-rose-600' : ''}`}>
-                          <span className="font-medium">{emp.name}</span>
-                          <span className="text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700">{emp.calloffs.length} sick</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div className="w-2/3 flex flex-col min-w-0">
-                    <div className="bg-slate-100 px-4 py-2 font-semibold text-sm border-b flex justify-between items-center shrink-0">
-                      <span>Medical Release Email</span>
-                      {selectedSickData && <button onClick={() => copyToClipboard(generateSickEmail(selectedSickData), 'sickEmail')} className="flex items-center gap-1 px-3 py-1 bg-rose-600 hover:bg-rose-700 text-white text-xs rounded"><Copy size={12}/> {copySuccess === 'sickEmail' ? 'Copied!' : 'Copy'}</button>}
-                    </div>
-                    <div className="flex-1 overflow-y-auto p-4">
-                      <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed">{generateSickEmail(selectedSickData)}</pre>
-                    </div>
-                  </div>
-                </div>
-              </div>
+              <Step number={3} title="Send medical release emails" hint="“Copy & next” moves down the list."
+                aside={<span className="text-sm text-slate-600">{copiedSickEmails.size} of {flaggedSickEmployees.length} copied</span>}>
+                <EmailPicker items={flaggedSickEmployees} selected={selectedSickData} onSelect={setSelectedSickEmployee} done={copiedSickEmails}
+                  badge={emp => <span className="shrink-0 text-xs px-2 py-0.5 rounded-full bg-rose-100 text-rose-700">{emp.calloffs.length} sick</span>}
+                  emailText={generateSickEmail(selectedSickData)} copySuccess={copySuccess}
+                  onCopy={advance => copyEmailFor({ list: flaggedSickEmployees, person: selectedSickData, text: generateSickEmail(selectedSickData), advance, markDone: setCopiedSickEmails, select: setSelectedSickEmployee })}/>
+              </Step>
             )}
           </div>
         )}
 
-        <div className="mt-6 text-center text-xs text-slate-400">Cornell Dining • NS/C = 1pt • NS/LC = 2pts • NS/NC = 3pts</div>
+        <div className="mt-6 text-center text-xs text-slate-400">Cornell Dining • NS/C = 1pt • NS/LC = 2pts • NS/NC = 3pts • NS/LS = 1pt • NS/S = 0pts</div>
       </div>
     </div>
   );
