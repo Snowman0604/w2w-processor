@@ -101,7 +101,7 @@ export const AttendancePolicyEngine = {
     if (isPickup) {
       return {
         type: isHostShift ? 'WO Host' : 'WO',
-        reason: isHostShift ? 'Door shift covered (half of a host WO)' : 'Shift covered by another employee',
+        reason: isHostShift ? 'Picked up a door shift (half of a host WO)' : 'Picked up an open shift (WO)',
         points: isHostShift ? -1 / WOPolicy.HALVES_PER_HOST_WO : -1
       };
     }
