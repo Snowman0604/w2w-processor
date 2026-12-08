@@ -181,16 +181,24 @@ export const W2WParser = {
         }
       }
       
-      entries.push({
+      // Each conflicting shift ("Dec 12, 2026 10:20am - 2:50pm FSW LUN") is its own call-off,
+      // so a two-shift day counts twice
+      const shiftPattern = new RegExp(`((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\\.?\\s+\\d{1,2},?\\s+\\d{4})\\s+(${this.timePattern.source})`, 'gi');
+      const shifts = [...entryText.matchAll(shiftPattern)]
+        .map(s => ({ date: new Date(s[1]), time: s[2].replace(/\s+/g, ' ').trim() }))
+        .filter(s => !isNaN(s.date));
+      if (shifts.length === 0) shifts.push({ date: parsedDate, time: shiftTime });
+
+      shifts.forEach(s => entries.push({
         name: this.formatName(m.name),
-        shiftDate: parsedDate,
-        shiftTime: shiftTime,
+        shiftDate: s.date,
+        shiftTime: s.time,
         requestedDate: requestedDate,
         comment: comment,
         isPickup: false,
         isHostShift: false,
         rawText: entryText.substring(0, 200)
-      });
+      }));
     }
     
     return entries;

@@ -59,22 +59,58 @@ export function buildGoogleSheetsScript(processedEntries, woExpirationEntries) {
   const calloffTypes = ['NS/C', 'NS/LC', 'NS/NC', 'NS/S', 'NS/LS'];
   const replacedWOs = [];
   let added = 0, updated = 0, errors = [];
+  // A second call-off on the same day (e.g. LUN and DIN) can't share the day's cell
+  const seenCalloffDays = {}, extraCalloffs = [], movedCalloffs = [];
   entries.forEach(e => {
     const row = employeeRows[e.name], col = dateColumns[e.date];
     if (row && col) {
+      const key = e.name + '|' + e.date;
+      if (calloffTypes.includes(e.infraction) && key in seenCalloffDays) {
+        // Only when the day-of cell was written this run, so re-running the script doesn't add it again
+        if (seenCalloffDays[key]) extraCalloffs.push(e);
+        return;
+      }
       const cell = logSheet.getRange(row, col);
       const current = cell.getValue();
+      let written = false;
       if (!current) {
         cell.setValue(e.infraction);
         added++;
+        written = true;
       } else if (current !== e.infraction && (calloffTypes.includes(e.infraction) && (current === 'WO' || current === 'WO Host'))) {
         cell.setValue(e.infraction);
         updated++;
+        written = true;
         replacedWOs.push({ name: e.name, date: e.date });
       }
+      if (calloffTypes.includes(e.infraction)) seenCalloffDays[key] = written;
     } else {
       errors.push((row ? '' : 'Employee: ' + e.name) + (col ? '' : ' Date: ' + e.date));
     }
+  });
+
+  // Extra same-day call-offs go in the nearest blank cell: day before, day after, then two days out, and so on
+  function shiftDay(dateStr, days) {
+    const p = dateStr.split('-');
+    const d = new Date(parseInt(p[0]), parseInt(p[1]) - 1, parseInt(p[2]) + days);
+    return Utilities.formatDate(d, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  extraCalloffs.forEach(e => {
+    const row = employeeRows[e.name];
+    for (let dist = 1; dist <= 60; dist++) {
+      for (const offset of [-dist, dist]) {
+        const col = dateColumns[shiftDay(e.date, offset)];
+        if (!col) continue;
+        const cell = logSheet.getRange(row, col);
+        if (!cell.getValue()) {
+          cell.setValue(e.infraction);
+          added++;
+          movedCalloffs.push(e.name + ': 2nd ' + e.infraction + ' on ' + e.date + ' went to ' + shiftDay(e.date, offset));
+          return;
+        }
+      }
+    }
+    errors.push('No blank cell near ' + e.date + ' for extra call-off: ' + e.name);
   });
 
   // Build a set of calloff name+date combos to skip WO writes for same-batch conflicts
@@ -162,6 +198,7 @@ export function buildGoogleSheetsScript(processedEntries, woExpirationEntries) {
   SpreadsheetApp.getUi().alert('Added ' + added + ' infractions.' +
     (updated ? '\\nUpdated ' + updated + ' (replaced WO with calloff).' : '') +
     (typeof removed !== 'undefined' && removed ? '\\nRemoved ' + removed + ' from WO Expiration.' : '') + '\\n' +
+    (movedCalloffs.length ? 'Same-day call-offs moved to a nearby blank cell:\\n' + movedCalloffs.join('\\n') + '\\n' : '') +
     (errors.length ? 'Errors: ' + errors.join(', ') : 'No errors.'));
 }`;
 }
